@@ -1,0 +1,4 @@
+.idea
+*.md
+cmake-build-debug
+maps/*

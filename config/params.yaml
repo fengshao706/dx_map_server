@@ -1,0 +1,71 @@
+debug:
+  enable: true # 是否启用调试模式
+  timing_enable: false # 是否打印各环节耗时（ESDF 增量更新 / 导出 / 发布）
+  global_cloud_pub_topic: "/dx_map_server/debug/global_map_cloud" # 全局点云发布话题名称
+  accumulated_cloud_pub_topic: "/dx_map_server/debug/accumulated_local_cloud" # 累积局部点云发布话题名称
+  dynamic_points_pub_topic: "/dx_map_server/debug/dynamic_obstacle_points" # 动态障碍物点云发布话题名称
+  esdf_marker_pub_topic: "/dx_map_server/debug/esdf_marker" # ESDF 可视化 Marker（POINTS，按距离彩虹着色，跳过无有效距离的格）
+  esdf_marker_pub_freq: 2.0 # ESDF 可视化 Marker 发布频率（Hz），<=0 表示每帧都发
+  roi_marker_enable: true # 是否发布 ROI 可视化 Marker（线框圆筒，跟随雷达）
+  roi_marker_pub_topic: "/dx_map_server/debug/roi" # ROI 可视化 Marker 话题（frame 为 camera_init）
+
+services:
+  segment_crosses_obstacle: "/dx_map_server/segment_crosses_obstacle" # 查询两点连线（map 系）是否穿过障碍物的服务名
+  set_virtual_wall: "/dx_map_server/set_virtual_wall" # 设置/清除两点连线（map 系）虚拟墙的服务名
+
+global_map:
+  cloud_filename: "globalmap_origin.pcd" # 全局点云路径（为空则不加载，启用仅基于局部点云的粗略避障）
+  downsample_voxel_size: 0.05 # 全局点云下采样体素大小，单位m
+  pub_freq: 1.0 # 调试用全局点云重发频率，单位Hz
+
+local_map:
+  frames: # 坐标系配置
+    map_frame: "map" # 场景地图坐标系；同时也是所有输出消息（点云/代价图/ESDF/Marker）的 frame
+    gravity_frame: "camera_init" # 重力对齐（z 轴竖直）的参考系；ROI 判定与 ROI Marker 用它
+    lidar_frame: "livox_frame" # 雷达坐标系
+    roi_reference_frame: "base_link" # ROI 圆心所在的 frame；改成 base_link 则 ROI 相对车体而非雷达
+  esdf: # ESDF 发布配置
+    pub_topic: "/dx_map_server/esdf" # ESDF 发布话题名称
+    max_distance: 6.0 # 距离饱和值（米）：超过此距离的格子一律报此值，须为正。影响发布给下游的数据
+    marker_max_dist: 2.5 # 可视化配色的距离上限（米）：只决定 rviz 里颜色铺开的范围，与 max_distance 无关
+  inflation: # 动态障碍物（局部代价地图/预测帧）的膨胀参数，使用物理距离计算
+    full_cost_radius_m: 0.1 # 满代价半径（米）：该半径内障碍代价保持255
+    cutoff_radius_m: 0.4 # 膨胀截断半径（米），超过该距离不再膨胀
+    decay_rate_per_m: 16.0 # 指数衰减率（1/m）
+  bypass_dynamic_obstacle: false # 是否绕过动态障碍物检测（开启后发布全空的局部代价地图，用于调试）
+  cloud_sub_topic: "/cloud_registered" # 局部点云订阅话题名称，用于动态障碍物分析
+  local_cost_maps_pub_topic: "/dx_map_server/local_cost_maps" # 局部代价地图序列发布话题（maps[0]=当前帧，maps[1..N]=预测帧）
+  cloud_accumulate_frames: 3 # 局部点云累积帧数
+  roi_xy_radius_min: 0.33 # 局部点云ROI的xy平面半径最小值（姿态基于imu_world系（z轴竖直），平移基于pitch_link系），单位m
+  roi_xy_radius_max: 4.0 # 局部点云ROI的xy平面半径最大值（姿态基于imu_world系（z轴竖直），平移基于pitch_link系），单位m
+  roi_z_max: 0.5 # 局部点云ROI的z轴最大值（姿态基于imu_world系（z轴竖直），平移基于pitch_link系），单位m
+  roi_z_min: -0.01 # 局部点云ROI的z轴最小值（姿态基于imu_world系（z轴竖直），平移基于pitch_link系），单位m
+  downsample_voxel_size: 0.02 # 局部点云下采样体素大小，单位m
+  with_global_cloud: # 有全局点云时通过比较局部点云与全局点云的最近邻距离来判断动态障碍物
+    enable_prediction: false # 有全局点云时是否启用目标跟踪预测
+    distance_threshold: 0.05 # 如果局部地图点与全局地图点的最近邻距离大于此阈值，认为是动态障碍物，单位m。有全局点云时使用
+  without_global_cloud: # 无全局点云时采用法向量垂直z轴的特征来判断动态障碍物
+    enable_prediction: false # 无全局点云时是否启用目标跟踪预测（法向量分析容易将台阶等静态结构误检为动态，轨迹预测意义不大）
+    normal_num_neighbors: 12 # 法向量估计使用的K近邻数量
+    vertical_normal_abs_z_max: 0.3 # |normal.z|小于该值视为法向量垂直z轴（认为是动态障碍物）
+  sor_num_neighbors: 12 # 统计离群点过滤使用的K近邻数量
+  sor_std_mul: 4.5 # SOR保留阈值=均值+sor_std_mul*标准差
+  min_projected_point_density_per_m2: 400.0 # 动态点投影密度阈值（点/m²），按地图分辨率换算为每格最小点数
+  min_obstacle_cluster_area_m2: 0.0075 # 障碍物连通域最小物理面积（m²，0=关闭），滤除噪声散点
+  min_obstacle_column_thickness_m: 0.10 # XY 柱最小厚度（m）：格内动态点 z 跨度低于该值不判为占据
+  obstacle_hold_frames: 20 # 关闭预测时，障碍连续未观测帧数超过该值才从 ESDF 剔除（<=0 关闭）
+  object_tracker: # 基于目标的动态障碍物跟踪与预测参数
+    morph_close_radius_m: 0.10 # 跟踪检测前形态学闭运算半径（m，0=关闭），只影响跟踪，不修改当前障碍图
+    min_tracking_component_area_m2: 0.0055 # 进入目标跟踪的最小连通域面积（m²），不负责从代价图删除小障碍
+    local_grid_extent_m: 2.0 # 目标局部栅格的最小物理边长（m），内部向上取整为以质心为中心的奇数边长
+    max_association_dist: 0.5 # 匈牙利匹配最大关联距离（m），超过则视为新目标
+    process_noise_std: 6.0 # KF 过程噪声（加速度标准差，m/s²），越大越信任量测，越小越信任模型
+    measurement_noise_std: 0.08 # KF 测量噪声标准差（m），对应质心观测精度
+    max_lost_frames: 30 # 连续未匹配帧数上限，超过则删除航迹
+    min_hits_to_confirm: 3 # 航迹连续匹配此次数后才进入运动预测；未确认障碍仍会静态保底写入未来代价图
+    local_grid_decay: 0.97 # 未匹配时局部栅格衰减因子，越小形状消失越快
+    local_grid_render_threshold: 0.3 # 局部栅格渲染阈值（0~1），低于此值不渲染
+    prediction_steps: 5 # 未来预测步数；prediction_steps × prediction_dt = 1.0 s 预测时域
+    prediction_dt: 0.1 # 预测步长（s），prediction_steps × prediction_dt = 总预测时长
+    prediction_velocity_decay_tau: 1.6 # 预测渲染速度指数衰减时间常数（s），越小越保守，<=0表示恒速外推
+    prediction_max_speed: 2.4 # 预测渲染速度上限（m/s），抑制噪声导致的过大外推，<=0表示不限制
