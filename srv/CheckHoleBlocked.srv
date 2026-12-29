@@ -1,0 +1,7 @@
+geometry_msgs/Point32[4] vertices
+---
+bool valid
+bool blocked
+float64 occupancy_ratio
+int32 occupied_cells
+int32 total_cells

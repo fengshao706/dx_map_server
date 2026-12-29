@@ -12,9 +12,11 @@ debug:
 services:
   segment_crosses_obstacle: "/dx_map_server/segment_crosses_obstacle" # 查询两点连线（map 系）是否穿过障碍物的服务名
   set_virtual_wall: "/dx_map_server/set_virtual_wall" # 设置/清除两点连线（map 系）虚拟墙的服务名
+  check_hole_blocked: "/dx_map_server/check_hole_blocked" # 查询四边形洞口（map 系四角点）是否被障碍堵住的服务名
+  hole_blocked_ratio_threshold: 0.2 # 洞口被判定为堵住的占据栅格比例阈值（0~1，比例严格大于该值才算堵住）
 
 global_map:
-  cloud_filename: "globalmap_origin.pcd" # 全局点云路径（为空则不加载，启用仅基于局部点云的粗略避障）
+  cloud_filename: "changdi_origin.pcd" # 全局点云路径（为空则不加载，启用仅基于局部点云的粗略避障）
   downsample_voxel_size: 0.05 # 全局点云下采样体素大小，单位m
   pub_freq: 1.0 # 调试用全局点云重发频率，单位Hz
 
@@ -35,37 +37,57 @@ local_map:
   bypass_dynamic_obstacle: false # 是否绕过动态障碍物检测（开启后发布全空的局部代价地图，用于调试）
   cloud_sub_topic: "/cloud_registered" # 局部点云订阅话题名称，用于动态障碍物分析
   local_cost_maps_pub_topic: "/dx_map_server/local_cost_maps" # 局部代价地图序列发布话题（maps[0]=当前帧，maps[1..N]=预测帧）
-  cloud_accumulate_frames: 3 # 局部点云累积帧数
+  cloud_accumulate_frames: 10 # 局部点云累积帧数
   roi_xy_radius_min: 0.33 # 局部点云ROI的xy平面半径最小值（姿态基于imu_world系（z轴竖直），平移基于pitch_link系），单位m
   roi_xy_radius_max: 4.0 # 局部点云ROI的xy平面半径最大值（姿态基于imu_world系（z轴竖直），平移基于pitch_link系），单位m
-  roi_z_max: 0.5 # 局部点云ROI的z轴最大值（姿态基于imu_world系（z轴竖直），平移基于pitch_link系），单位m
-  roi_z_min: -0.01 # 局部点云ROI的z轴最小值（姿态基于imu_world系（z轴竖直），平移基于pitch_link系），单位m
-  downsample_voxel_size: 0.02 # 局部点云下采样体素大小，单位m
+  roi_z_max: 0.6 # 局部点云ROI的z轴最大值（姿态基于imu_world系（z轴竖直），平移基于pitch_link系），单位m
+  roi_z_min: -0.1 # 局部点云ROI的z轴最小值（姿态基于imu_world系（z轴竖直），平移基于pitch_link系），单位m
+  downsample_voxel_size: 0.01 # 局部点云下采样体素大小，单位m
   with_global_cloud: # 有全局点云时通过比较局部点云与全局点云的最近邻距离来判断动态障碍物
-    enable_prediction: false # 有全局点云时是否启用目标跟踪预测
+    enable_prediction: true # 有全局点云时是否启用目标跟踪预测
     distance_threshold: 0.05 # 如果局部地图点与全局地图点的最近邻距离大于此阈值，认为是动态障碍物，单位m。有全局点云时使用
-  without_global_cloud: # 无全局点云时采用法向量垂直z轴的特征来判断动态障碍物
+  without_global_cloud: # 无全局点云时的动态障碍物判据
     enable_prediction: false # 无全局点云时是否启用目标跟踪预测（法向量分析容易将台阶等静态结构误检为动态，轨迹预测意义不大）
     normal_num_neighbors: 12 # 法向量估计使用的K近邻数量
     vertical_normal_abs_z_max: 0.3 # |normal.z|小于该值视为法向量垂直z轴（认为是动态障碍物）
+    use_patchworkpp: false # 是否手动开启 Patchwork++ 地面分割，用非地面点作为动态障碍候选（关闭则回退法向量判据）
+    patchworkpp:
+      verbose: false
+      sensor_height: 0.15 # 雷达原点相对地面的高度，单位m
+      min_range: 0.01 # 最小地面估计半径，须不大于 roi_xy_radius_min，否则范围内的点会被判为非地面
+      max_range: 4.5 # 最大地面估计半径，须不小于 roi_xy_radius_max
+      num_iter: 5 # 地面平面拟合迭代次数
+      num_lpr: 30 # 每个分块选取的最低点代表数量
+      num_min_pts: 3 # 每个分块参与地面拟合的最小点数
+      th_seeds: 0.6 # 种子点高度阈值
+      th_dist: 0.2 # 地面厚度阈值
+      th_seeds_v: 0.3 # 竖直结构种子高度阈值
+      th_dist_v: 0.125 # 竖直结构厚度阈值
+      uprightness_thr: 0.707 # 地面法向量朝上程度阈值
+      adaptive_seed_selection_margin: -0.2 # 自适应种子选择边界系数
+      elevation_thresholds: [0.4, 0.5, 0.6, 0.7] # 各环高度阈值（自适应更新）
+      flatness_thresholds: [0.0, 0.00025, 0.00037, 0.00037] # 各环平整度阈值（自适应更新）
+      enable_RNR: true # 无强度信息时关闭反射噪声去除
+      enable_RVPF: true # 关闭区域竖直面拟合
+      enable_TGR: true # 开启时序地面翻案
   sor_num_neighbors: 12 # 统计离群点过滤使用的K近邻数量
   sor_std_mul: 4.5 # SOR保留阈值=均值+sor_std_mul*标准差
-  min_projected_point_density_per_m2: 400.0 # 动态点投影密度阈值（点/m²），按地图分辨率换算为每格最小点数
+  min_projected_point_density_per_m2: 300.0 # 动态点投影密度阈值（点/m²），按地图分辨率换算为每格最小点数
   min_obstacle_cluster_area_m2: 0.0075 # 障碍物连通域最小物理面积（m²，0=关闭），滤除噪声散点
-  min_obstacle_column_thickness_m: 0.10 # XY 柱最小厚度（m）：格内动态点 z 跨度低于该值不判为占据
+  min_obstacle_column_thickness_m: 0.1 # XY 柱最小厚度（m）：格内动态点 z 跨度低于该值不判为占据
   obstacle_hold_frames: 20 # 关闭预测时，障碍连续未观测帧数超过该值才从 ESDF 剔除（<=0 关闭）
   object_tracker: # 基于目标的动态障碍物跟踪与预测参数
     morph_close_radius_m: 0.10 # 跟踪检测前形态学闭运算半径（m，0=关闭），只影响跟踪，不修改当前障碍图
     min_tracking_component_area_m2: 0.0055 # 进入目标跟踪的最小连通域面积（m²），不负责从代价图删除小障碍
     local_grid_extent_m: 2.0 # 目标局部栅格的最小物理边长（m），内部向上取整为以质心为中心的奇数边长
     max_association_dist: 0.5 # 匈牙利匹配最大关联距离（m），超过则视为新目标
-    process_noise_std: 6.0 # KF 过程噪声（加速度标准差，m/s²），越大越信任量测，越小越信任模型
+    process_noise_std: 32.0 # KF 过程噪声（加速度标准差，m/s²），越大越信任量测，越小越信任模型
     measurement_noise_std: 0.08 # KF 测量噪声标准差（m），对应质心观测精度
     max_lost_frames: 30 # 连续未匹配帧数上限，超过则删除航迹
     min_hits_to_confirm: 3 # 航迹连续匹配此次数后才进入运动预测；未确认障碍仍会静态保底写入未来代价图
-    local_grid_decay: 0.97 # 未匹配时局部栅格衰减因子，越小形状消失越快
+    local_grid_decay: 0.985 # 未匹配时局部栅格衰减因子，越小形状消失越快
     local_grid_render_threshold: 0.3 # 局部栅格渲染阈值（0~1），低于此值不渲染
-    prediction_steps: 5 # 未来预测步数；prediction_steps × prediction_dt = 1.0 s 预测时域
+    prediction_steps: 1 # 未来预测步数；prediction_steps × prediction_dt = 1.0 s 预测时域
     prediction_dt: 0.1 # 预测步长（s），prediction_steps × prediction_dt = 总预测时长
     prediction_velocity_decay_tau: 1.6 # 预测渲染速度指数衰减时间常数（s），越小越保守，<=0表示恒速外推
     prediction_max_speed: 2.4 # 预测渲染速度上限（m/s），抑制噪声导致的过大外推，<=0表示不限制

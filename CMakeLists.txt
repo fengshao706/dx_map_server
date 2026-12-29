@@ -1,8 +1,6 @@
 cmake_minimum_required(VERSION 3.10)
 project(dx_map_server)
 
-# ROS1 Noetic runs on Ubuntu 20.04, whose newest available toolchain is gcc-10;
-# that caps the language level at C++20 instead of C++23.
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -26,6 +24,7 @@ find_package(catkin REQUIRED COMPONENTS
 find_package(Eigen3 3.3.7 REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(PCL REQUIRED)
+find_package(patchworkpp REQUIRED)
 
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS "src/*.cpp")
 
@@ -39,6 +38,7 @@ add_message_files(
 add_service_files(
   FILES
   SegmentCrossesObstacle.srv
+  CheckHoleBlocked.srv
 )
 
 generate_messages(
@@ -99,6 +99,7 @@ target_link_libraries(${PROJECT_NAME}
   Eigen3::Eigen
   ${OpenCV_LIBS}
   ${PCL_LIBRARIES}
+  patchworkpp::ground_seg_cores
 )
 
 add_executable(${PROJECT_NAME}_node ${node_source})
@@ -117,7 +118,7 @@ add_dependencies(${PROJECT_NAME}_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catk
 foreach(target ${PROJECT_NAME} ${PROJECT_NAME}_node)
   target_compile_options(${target} PRIVATE
     $<$<CONFIG:Debug>:-O0 -g -Wall -Wextra -Wpedantic -Wconversion -fsanitize=address,undefined -fstack-protector-strong -fcf-protection=full>
-    $<$<CONFIG:Release>:-O3 -DNDEBUG -Wall -Wextra -Wpedantic -Wconversion -flto=auto -march=native>
+    $<$<CONFIG:Release>:-O3 -DNDEBUG -Wall -Wextra -Wpedantic -Wconversion -flto=auto>
   )
 
   target_link_options(${target} PRIVATE

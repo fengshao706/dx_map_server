@@ -1,5 +1,6 @@
 #include <Eigen/Dense>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -11,30 +12,37 @@
 #include <pcl/point_types.h>
 #include <pcl/io/pcd_io.h>
 #include <pcl/point_cloud.h>
+#include <pcl/features/normal_3d.h>
+#include <pcl/filters/statistical_outlier_removal.h>
+#include <pcl/filters/voxel_grid.h>
+#include <pcl/kdtree/kdtree_flann.h>
+#include <pcl/search/kdtree.h>
 #include <tf2_ros/transform_listener.h>
 #include <tf2_ros/buffer.h>
 #include <std_msgs/Header.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <nav_msgs/OccupancyGrid.h>
 #include <dx_map_server/CostMaps.h>
+#include <dx_map_server/CheckHoleBlocked.h>
 #include <dx_map_server/EsdfMap.h>
 #include <dx_map_server/SegmentCrossesObstacle.h>
 #include <rm_msgs/SetVirtualWall.h>
 #include <common_utils/convert.hpp>
-#include <small_gicp/ann/kdtree.hpp>
-#include <small_gicp/points/point_cloud.hpp>
-#include <small_gicp/util/downsampling.hpp>
-#include <small_gicp/util/normal_estimation.hpp>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <map_server/object_tracker.hpp>
 #include <map_server/prediction_cost_map_renderer.hpp>
 #include <map_server/utils.hpp>
+#include <patchwork/patchworkpp.h>
 #include "esdf/ESDFMap.h"
 
 namespace map_server
 {
+  using PointT = pcl::PointXYZ;
+  using PointCloud = pcl::PointCloud<PointT>;
+
   struct WithGlobalCloudParams
   {
     double distance_threshold;
@@ -46,6 +54,7 @@ namespace map_server
     int normal_num_neighbors;
     double vertical_normal_abs_z_max;
     bool enable_prediction;
+    bool use_patchworkpp;
   };
 
   struct LocalMapParams
@@ -90,6 +99,7 @@ namespace map_server
     int obstacle_hold_frames_ = 20;
     cv::Mat esdf_obstacle_hold_counts_;
     bool bypass_dynamic_obstacle_;
+    double hole_blocked_ratio_threshold_ = 0.5;
     double esdf_max_distance_ = 2.0;
     double esdf_marker_max_dist_ = 2.5;
     double esdf_marker_pub_freq_ = 2.0;
@@ -102,13 +112,15 @@ namespace map_server
     std::string roi_reference_frame_ = "livox_frame";
 
     map_utils::MapInflationParams local_inflation_params_{}; // local_map.inflation.*，动态障碍物（局部代价地图/预测帧）
-    small_gicp::PointCloud::Ptr global_point_cloud_;
-    small_gicp::KdTree<small_gicp::PointCloud>::Ptr global_kdtree_;
-    std::deque<small_gicp::PointCloud::Ptr> local_map_cloud_queue_;
+    PointCloud::Ptr global_point_cloud_;
+    std::unique_ptr<pcl::KdTreeFLANN<PointT>> global_kdtree_;
+    std::deque<PointCloud::Ptr> local_map_cloud_queue_;
+    std::unique_ptr<patchwork::PatchWorkpp> patchworkpp_;
 
     ros::Subscriber local_cloud_sub_;
     ros::ServiceServer segment_crosses_obstacle_srv_;
     ros::ServiceServer set_virtual_wall_srv_;
+    ros::ServiceServer check_hole_blocked_srv_;
     ros::Publisher local_cost_maps_pub_;
     ros::Publisher esdf_pub_;
     ros::Publisher esdf_marker_pub_;
@@ -153,21 +165,26 @@ namespace map_server
     bool setVirtualWallCallback(
       rm_msgs::SetVirtualWall::Request& req,
       rm_msgs::SetVirtualWall::Response& res);
+    bool checkHoleBlockedCallback(
+      dx_map_server::CheckHoleBlocked::Request& req,
+      dx_map_server::CheckHoleBlocked::Response& res);
     bool forEachCellOnSegment(double x1, double y1, double x2, double y2,
                               const std::function<bool(int, int)>& fn) const;
-    small_gicp::PointCloud::Ptr preprocess_cloud(const sensor_msgs::PointCloud2::ConstPtr& msg) const;
-    small_gicp::PointCloud extract_dynamic_points_with_global_map(const small_gicp::PointCloud& cloud) const;
-    small_gicp::PointCloud extract_dynamic_points_without_global_map(const small_gicp::PointCloud& cloud) const;
-    small_gicp::PointCloud remove_statistical_outliers(const small_gicp::PointCloud& cloud) const;
+    PointCloud::Ptr preprocess_cloud(const sensor_msgs::PointCloud2::ConstPtr& msg) const;
+    PointCloud filter_points_with_roi(const PointCloud& cloud) const;
+    PointCloud extract_dynamic_points_with_global_map(const PointCloud& cloud) const;
+    PointCloud extract_dynamic_points_without_global_map(const PointCloud& cloud) const;
+    PointCloud extract_dynamic_points_with_patchworkpp(const PointCloud& cloud);
+    PointCloud remove_statistical_outliers(const PointCloud& cloud) const;
     void update_resolution_dependent_params();
-    cv::Mat create_obstacle_mask(const small_gicp::PointCloud& dynamic_points) const;
+    cv::Mat create_obstacle_mask(const PointCloud& dynamic_points) const;
     cv::Mat apply_obstacle_hold(const cv::Mat& mask);
     void apply_esdf_delta(const cv::Mat& merged_mask);
     void publish_esdf(const ros::Time& stamp);
     void publish_esdf_marker(const ros::Time& stamp);
     void publish_roi_marker(const Eigen::Vector3d& lidar_pos_camera_init, const ros::Time& stamp) const;
     void fill_occupancy_grid(const cv::Mat& cost_map, const ros::Time& stamp, nav_msgs::OccupancyGrid& grid) const;
-    void pub_cloud(const small_gicp::PointCloud& cloud, const ros::Time& stamp, const ros::Publisher& publisher) const;
+    void pub_cloud(const PointCloud& cloud, const ros::Time& stamp, const ros::Publisher& publisher) const;
   };
 
   MapServerNode::MapServerNode(ros::NodeHandle nh, fiesta::ESDFMap& esdf_map,
@@ -220,6 +237,56 @@ namespace map_server
       load_param<double>("local_map/without_global_cloud/vertical_normal_abs_z_max", 0.3);
     local_map_params_.without_global_cloud.enable_prediction =
       load_param<bool>("local_map/without_global_cloud/enable_prediction", false);
+    local_map_params_.without_global_cloud.use_patchworkpp =
+      load_param<bool>("local_map/without_global_cloud/use_patchworkpp", false);
+    if (local_map_params_.without_global_cloud.use_patchworkpp)
+    {
+      patchwork::Params params;
+      params.verbose = load_param<bool>("local_map/without_global_cloud/patchworkpp/verbose", false);
+      params.sensor_height =
+        load_param<double>("local_map/without_global_cloud/patchworkpp/sensor_height", 0.35);
+      params.min_range = load_param<double>("local_map/without_global_cloud/patchworkpp/min_range", 0.01);
+      params.max_range = load_param<double>("local_map/without_global_cloud/patchworkpp/max_range", 4.5);
+      params.num_iter = load_param<int>("local_map/without_global_cloud/patchworkpp/num_iter", 5);
+      params.num_lpr = load_param<int>("local_map/without_global_cloud/patchworkpp/num_lpr", 30);
+      params.num_min_pts = load_param<int>("local_map/without_global_cloud/patchworkpp/num_min_pts", 3);
+      params.th_seeds = load_param<double>("local_map/without_global_cloud/patchworkpp/th_seeds", 0.6);
+      params.th_dist = load_param<double>("local_map/without_global_cloud/patchworkpp/th_dist", 0.2);
+      params.th_seeds_v = load_param<double>("local_map/without_global_cloud/patchworkpp/th_seeds_v", 0.3);
+      params.th_dist_v = load_param<double>("local_map/without_global_cloud/patchworkpp/th_dist_v", 0.125);
+      params.uprightness_thr =
+        load_param<double>("local_map/without_global_cloud/patchworkpp/uprightness_thr", 0.707);
+      params.adaptive_seed_selection_margin =
+        load_param<double>("local_map/without_global_cloud/patchworkpp/adaptive_seed_selection_margin", -0.2);
+      params.enable_RNR = load_param<bool>("local_map/without_global_cloud/patchworkpp/enable_RNR", false);
+      params.enable_RVPF = load_param<bool>("local_map/without_global_cloud/patchworkpp/enable_RVPF", false);
+      params.enable_TGR = load_param<bool>("local_map/without_global_cloud/patchworkpp/enable_TGR", true);
+      if (!pnh_.getParam("local_map/without_global_cloud/patchworkpp/elevation_thresholds",
+                         params.elevation_thr))
+      {
+        ROS_WARN(
+          "map_server: parameter 'local_map/without_global_cloud/patchworkpp/elevation_thresholds' "
+          "not set, using default");
+      }
+      if (!pnh_.getParam("local_map/without_global_cloud/patchworkpp/flatness_thresholds",
+                         params.flatness_thr))
+      {
+        ROS_WARN(
+          "map_server: parameter 'local_map/without_global_cloud/patchworkpp/flatness_thresholds' "
+          "not set, using default");
+      }
+      if (!(params.min_range < params.max_range)
+        || params.min_range > local_map_params_.roi_xy_radius_min
+        || params.max_range < local_map_params_.roi_xy_radius_max)
+      {
+        throw std::invalid_argument("map_server: invalid patchworkpp range parameters");
+      }
+      if (params.elevation_thr.size() < 4 || params.flatness_thr.size() < 4)
+      {
+        throw std::invalid_argument("map_server: patchworkpp thresholds must have at least 4 entries");
+      }
+      patchworkpp_ = std::make_unique<patchwork::PatchWorkpp>(params);
+    }
     local_map_params_.sor_num_neighbors = load_param<int>("local_map/sor_num_neighbors", 12);
     local_map_params_.sor_std_mul = load_param<double>("local_map/sor_std_mul", 2.0);
     local_map_params_.min_projected_point_density_per_m2 =
@@ -307,24 +374,39 @@ namespace map_server
     if (!global_cloud_filename.empty())
     {
       std::string global_cloud_path = ros::package::getPath("dx_map_server") + "/maps/" + global_cloud_filename;
-      auto global_cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+      PointCloud::Ptr global_cloud(new PointCloud);
       if (pcl::io::loadPCDFile(global_cloud_path, *global_cloud) == -1)
       {
         ROS_FATAL("Failed to load global point cloud from %s", global_cloud_path.c_str());
         throw std::runtime_error("Failed to load global point cloud");
       }
-      global_point_cloud_ = std::make_shared<small_gicp::PointCloud>(
-        utils::convert_to<small_gicp::PointCloud>(*global_cloud)
-      );
-      ROS_INFO("Loaded global point cloud with %zu points", global_point_cloud_->size());
+      ROS_INFO("Loaded global point cloud with %zu points", global_cloud->size());
       double global_downsample_voxel_size = load_param<double>("global_map/downsample_voxel_size", 0.05);
-      if (global_downsample_voxel_size > 0.0)
+      if (global_downsample_voxel_size > 0.0 && !global_cloud->empty())
       {
-        global_point_cloud_ = small_gicp::voxelgrid_sampling(*global_point_cloud_, global_downsample_voxel_size);
+        PointCloud::Ptr downsampled(new PointCloud);
+        pcl::VoxelGrid<PointT> voxel_grid;
+        voxel_grid.setInputCloud(global_cloud);
+        const float leaf_size = static_cast<float>(global_downsample_voxel_size);
+        voxel_grid.setLeafSize(leaf_size, leaf_size, leaf_size);
+        voxel_grid.filter(*downsampled);
+        global_point_cloud_ = downsampled;
       }
-      global_kdtree_ = std::make_shared<small_gicp::KdTree<small_gicp::PointCloud>>(
-        global_point_cloud_, small_gicp::KdTreeBuilder());
-      ROS_INFO("Downsampled global point cloud to %zu points", global_point_cloud_->size());
+      else
+      {
+        global_point_cloud_ = global_cloud;
+      }
+      if (!global_point_cloud_->empty())
+      {
+        global_kdtree_ = std::make_unique<pcl::KdTreeFLANN<PointT>>();
+        global_kdtree_->setInputCloud(global_point_cloud_);
+        ROS_INFO("Downsampled global point cloud to %zu points", global_point_cloud_->size());
+      }
+      else
+      {
+        global_point_cloud_.reset();
+        ROS_WARN("Global point cloud is empty, disabling global map based detection");
+      }
     }
     else
     {
@@ -366,6 +448,18 @@ namespace map_server
       "services/set_virtual_wall", "/dx_map_server/set_virtual_wall");
     set_virtual_wall_srv_ = nh_.advertiseService(
       set_virtual_wall_service, &MapServerNode::setVirtualWallCallback, this);
+
+    const std::string check_hole_blocked_service = load_param<std::string>(
+      "services/check_hole_blocked", "/dx_map_server/check_hole_blocked");
+    check_hole_blocked_srv_ = nh_.advertiseService(
+      check_hole_blocked_service, &MapServerNode::checkHoleBlockedCallback, this);
+    hole_blocked_ratio_threshold_ = load_param<double>(
+      "services/hole_blocked_ratio_threshold", 0.5);
+    if (!(hole_blocked_ratio_threshold_ > 0.0 && hole_blocked_ratio_threshold_ <= 1.0))
+    {
+      throw std::invalid_argument(
+        "map_server: services/hole_blocked_ratio_threshold must be in (0, 1]");
+    }
 
     update_resolution_dependent_params();
 
@@ -437,6 +531,127 @@ namespace map_server
         return true;
       });
     res.crosses_obstacle = crosses || !completed;
+    return true;
+  }
+
+  bool MapServerNode::checkHoleBlockedCallback(
+    dx_map_server::CheckHoleBlocked::Request& req,
+    dx_map_server::CheckHoleBlocked::Response& res)
+  {
+    res.valid = false;
+    res.blocked = false;
+    res.occupancy_ratio = 0.0;
+    res.occupied_cells = 0;
+    res.total_cells = 0;
+
+    std::array<std::array<double, 2>, 4> vertices{};
+    double centroid_x = 0.0;
+    double centroid_y = 0.0;
+    for (size_t i = 0; i < vertices.size(); ++i)
+    {
+      const double x = static_cast<double>(req.vertices[i].x);
+      const double y = static_cast<double>(req.vertices[i].y);
+      if (!std::isfinite(x) || !std::isfinite(y))
+      {
+        return true;
+      }
+      vertices[i] = {x, y};
+      centroid_x += x;
+      centroid_y += y;
+    }
+    centroid_x /= static_cast<double>(vertices.size());
+    centroid_y /= static_cast<double>(vertices.size());
+
+    std::sort(vertices.begin(), vertices.end(),
+      [centroid_x, centroid_y](const auto& lhs, const auto& rhs) {
+        const double lhs_angle = std::atan2(lhs[1] - centroid_y, lhs[0] - centroid_x);
+        const double rhs_angle = std::atan2(rhs[1] - centroid_y, rhs[0] - centroid_x);
+        return lhs_angle < rhs_angle;
+      });
+
+    double twice_area = 0.0;
+    double min_x = vertices[0][0];
+    double max_x = vertices[0][0];
+    double min_y = vertices[0][1];
+    double max_y = vertices[0][1];
+    for (size_t i = 0; i < vertices.size(); ++i)
+    {
+      const size_t j = (i + 1) % vertices.size();
+      twice_area += vertices[i][0] * vertices[j][1] - vertices[j][0] * vertices[i][1];
+      min_x = std::min(min_x, vertices[i][0]);
+      max_x = std::max(max_x, vertices[i][0]);
+      min_y = std::min(min_y, vertices[i][1]);
+      max_y = std::max(max_y, vertices[i][1]);
+    }
+    if (std::abs(twice_area) * 0.5 < 1e-9)
+    {
+      return true;
+    }
+
+    constexpr double max_abs_coordinate = 1e6;
+    if (min_x < -max_abs_coordinate || max_x > max_abs_coordinate
+      || min_y < -max_abs_coordinate || max_y > max_abs_coordinate)
+    {
+      return true;
+    }
+
+    const int min_cell_x = grid_.cell_x(min_x);
+    const int max_cell_x = grid_.cell_x(max_x);
+    const int min_cell_y = grid_.cell_y(min_y);
+    const int max_cell_y = grid_.cell_y(max_y);
+    const long long bbox_cells =
+      static_cast<long long>(max_cell_x - min_cell_x + 1)
+      * static_cast<long long>(max_cell_y - min_cell_y + 1);
+    const long long map_cells = static_cast<long long>(map_size_x_) * map_size_y_;
+    if (bbox_cells > 4 * map_cells)
+    {
+      return true;
+    }
+
+    int total_cells = 0;
+    int occupied_cells = 0;
+    for (int cell_y = min_cell_y; cell_y <= max_cell_y; ++cell_y)
+    {
+      for (int cell_x = min_cell_x; cell_x <= max_cell_x; ++cell_x)
+      {
+        const double center_x = grid_.world_x(cell_x);
+        const double center_y = grid_.world_y(cell_y);
+        bool inside = false;
+        for (size_t i = 0, j = vertices.size() - 1; i < vertices.size(); j = i++)
+        {
+          const double xi = vertices[i][0];
+          const double yi = vertices[i][1];
+          const double xj = vertices[j][0];
+          const double yj = vertices[j][1];
+          if (((yi > center_y) != (yj > center_y))
+            && (center_x < xj + (xi - xj) * (center_y - yj) / (yi - yj)))
+          {
+            inside = !inside;
+          }
+        }
+        if (!inside)
+        {
+          continue;
+        }
+        ++total_cells;
+        if (!grid_.in_bounds(cell_x, cell_y)
+          || esdf_map_.GetOccupancy(Eigen::Vector2i(cell_x, cell_y)) != 0)
+        {
+          ++occupied_cells;
+        }
+      }
+    }
+
+    if (total_cells == 0)
+    {
+      return true;
+    }
+
+    res.valid = true;
+    res.occupied_cells = occupied_cells;
+    res.total_cells = total_cells;
+    res.occupancy_ratio = static_cast<double>(occupied_cells) / static_cast<double>(total_cells);
+    res.blocked = res.occupancy_ratio > hole_blocked_ratio_threshold_;
     return true;
   }
 
@@ -589,27 +804,41 @@ namespace map_server
     {
       local_map_cloud_queue_.pop_back();
     }
-    small_gicp::PointCloud accumulated;
+    PointCloud::Ptr accumulated(new PointCloud);
     for (const auto& cloud : local_map_cloud_queue_)
     {
-      accumulated.points.insert(accumulated.points.end(), cloud->points.begin(), cloud->points.end());
+      *accumulated += *cloud;
+      if (accumulated->header.frame_id.empty())
+      {
+        accumulated->header.frame_id = cloud->header.frame_id;
+      }
     }
-    if (local_map_params_.downsample_voxel_size > 0.0) //做降采样操作
+    if (local_map_params_.downsample_voxel_size > 0.0 && !accumulated->empty()) //做降采样操作
     {
-      accumulated = *small_gicp::voxelgrid_sampling(accumulated,local_map_params_.downsample_voxel_size);
+      PointCloud::Ptr downsampled(new PointCloud);
+      pcl::VoxelGrid<PointT> voxel_grid;
+      voxel_grid.setInputCloud(accumulated);
+      const float leaf_size = static_cast<float>(local_map_params_.downsample_voxel_size);
+      voxel_grid.setLeafSize(leaf_size, leaf_size, leaf_size);
+      voxel_grid.filter(*downsampled);
+      accumulated = downsampled;
     }
 
     // 先提取动态障碍物点，再进行离群点过滤
-    small_gicp::PointCloud dynamic_points;
-    if (global_kdtree_)
+    PointCloud dynamic_points;
+    if (global_kdtree_) //有全局点云的情况
     {
-      dynamic_points = extract_dynamic_points_with_global_map(accumulated);
+      dynamic_points = extract_dynamic_points_with_global_map(*accumulated);
+    }
+    else if (local_map_params_.without_global_cloud.use_patchworkpp && patchworkpp_)
+    {
+      dynamic_points = extract_dynamic_points_with_patchworkpp(*accumulated);
     }
     else
     {
-      dynamic_points = extract_dynamic_points_without_global_map(accumulated);
+      dynamic_points = extract_dynamic_points_without_global_map(*accumulated);
     }
-    const small_gicp::PointCloud denoised_dynamic_points = remove_statistical_outliers(dynamic_points); //经过离群点去除之后的点云
+    const PointCloud denoised_dynamic_points = remove_statistical_outliers(dynamic_points); //经过离群点去除之后的点云
 
     // 动态障碍物分析
     cv::Mat obstacle_mask = create_obstacle_mask(denoised_dynamic_points); //障碍物掩模
@@ -693,16 +922,16 @@ namespace map_server
     if (enable_debug_)
     {
       pub_cloud(denoised_dynamic_points, msg->header.stamp, debug_dynamic_points_pub_);
-      pub_cloud(accumulated, msg->header.stamp, debug_accumulated_cloud_pub_);
+      pub_cloud(*accumulated, msg->header.stamp, debug_accumulated_cloud_pub_);
     }
   }
 
   /**@brief 预处理点云，并返回符合要求的落入roi之内的点云
    *@return 落入roi之内的点云
    * **/
-  small_gicp::PointCloud::Ptr MapServerNode::preprocess_cloud(const sensor_msgs::PointCloud2::ConstPtr& msg) const
+  PointCloud::Ptr MapServerNode::preprocess_cloud(const sensor_msgs::PointCloud2::ConstPtr& msg) const
   {
-    auto preprocessed = std::make_shared<small_gicp::PointCloud>();
+    PointCloud::Ptr preprocessed(new PointCloud);
 
     // 查找x, y, z字段的偏移量，确定data中xyz数据的位置索引
     size_t offset_x = static_cast<size_t>(-1), offset_y = static_cast<size_t>(-1), offset_z = static_cast<size_t>(-1);
@@ -770,6 +999,8 @@ namespace map_server
       return preprocessed;
     }
 
+    preprocessed->header.frame_id = map_frame_;
+
     // 遍历点云，过滤并转换点
     const size_t point_step = msg->point_step; //每个点在data里面所占的字节数
     const size_t num_points = msg->width * msg->height;
@@ -789,7 +1020,11 @@ namespace map_server
       if (local_map_params_.roi_xy_radius_min < distance_xy && distance_xy < local_map_params_.roi_xy_radius_max &&
         local_map_params_.roi_z_min < pt_rel.z() && pt_rel.z() < local_map_params_.roi_z_max)
       {
-        preprocessed->points.emplace_back(pt_map.x(), pt_map.y(), pt_map.z(), 1.0);
+        preprocessed->emplace_back(
+          static_cast<float>(pt_map.x()),
+          static_cast<float>(pt_map.y()),
+          static_cast<float>(pt_map.z())
+        );
       } //将落入roi的点加入到preprocessed中
       data_ptr += point_step;
     }
@@ -800,23 +1035,73 @@ namespace map_server
     return preprocessed;
   }
 
+  PointCloud MapServerNode::filter_points_with_roi(const PointCloud& cloud) const
+  {
+    PointCloud filtered;
+    if (cloud.empty())
+    {
+      return filtered;
+    }
+
+    const std::string& cloud_frame = cloud.header.frame_id;
+    if (cloud_frame.empty())
+    {
+      ROS_WARN("Failed to lookup ROI transform: input cloud has empty frame_id");
+      return filtered;
+    }
+
+    Eigen::Isometry3d cloud_to_gravity;
+    Eigen::Vector3d roi_origin_imu_world;
+    try
+    {
+      cloud_to_gravity = utils::convert_to<Eigen::Isometry3d>(
+        tf_buffer_->lookupTransform(gravity_frame_, cloud_frame, ros::Time(0)).transform
+      );
+      roi_origin_imu_world = utils::convert_to<Eigen::Isometry3d>(
+        tf_buffer_->lookupTransform(gravity_frame_, roi_reference_frame_, ros::Time(0)).transform
+      ).translation().head<3>();
+    }
+    catch (const std::exception& ex)
+    {
+      ROS_WARN("Failed to lookup ROI transform from '%s': %s", cloud_frame.c_str(), ex.what());
+      return filtered;
+    }
+
+    filtered.header.frame_id = cloud_frame;
+    filtered.points.reserve(cloud.points.size());
+    for (const auto& point : cloud.points)
+    {
+      const Eigen::Vector3d point_vec(point.x, point.y, point.z);
+      const Eigen::Vector3d rel = cloud_to_gravity * point_vec - roi_origin_imu_world;
+      const double distance_xy = std::hypot(rel.x(), rel.y());
+      if (local_map_params_.roi_xy_radius_min < distance_xy && distance_xy < local_map_params_.roi_xy_radius_max &&
+        local_map_params_.roi_z_min < rel.z() && rel.z() < local_map_params_.roi_z_max)
+      {
+        filtered.push_back(point);
+      }
+    }
+    return filtered;
+  }
+
   /**@brief 将当前点云与全局点云做比较，获取离群点（动态点）
    *@param cloud 当前点云
    *@return 离群点（动态点）
    * **/
-  small_gicp::PointCloud MapServerNode::extract_dynamic_points_with_global_map(const small_gicp::PointCloud& cloud) const
+  PointCloud MapServerNode::extract_dynamic_points_with_global_map(const PointCloud& cloud) const
   {
-    small_gicp::PointCloud dynamic_points;
+    PointCloud dynamic_points;
+    dynamic_points.header.frame_id = cloud.header.frame_id;
     const double distance_sq_threshold = local_map_params_.with_global_cloud.distance_threshold * local_map_params_.
       with_global_cloud.distance_threshold;
+    std::vector<int> indices(1);
+    std::vector<float> sq_dists(1);
+    dynamic_points.points.reserve(cloud.size());
     for (const auto& point : cloud.points)
     {
-      size_t index = 0;
-      double sq_dist = 0.0;
-      global_kdtree_->knn_search(point, 1, &index, &sq_dist);
-      if (sq_dist > distance_sq_threshold)
+      const int found = global_kdtree_->nearestKSearch(point, 1, indices, sq_dists);
+      if (found > 0 && static_cast<double>(sq_dists[0]) > distance_sq_threshold)
       {
-        dynamic_points.points.push_back(point);
+        dynamic_points.push_back(point);
       }
     }
     return dynamic_points;
@@ -826,97 +1111,99 @@ namespace map_server
    *@param cloud 点云
    *@return 去除离群点之后的点云
    * **/
-  small_gicp::PointCloud MapServerNode::remove_statistical_outliers(const small_gicp::PointCloud& cloud) const
+  PointCloud MapServerNode::remove_statistical_outliers(const PointCloud& cloud) const
   {
-    small_gicp::PointCloud filtered;
+    PointCloud filtered;
     if (cloud.empty())
     {
       return filtered;
     }
 
-    const int knn = std::max(1, local_map_params_.sor_num_neighbors); //k个邻居
-    const size_t knn_query_size = static_cast<size_t>(knn) + 1;
-    if (cloud.size() < knn_query_size)
+    const int knn = std::max(1, local_map_params_.sor_num_neighbors);
+    if (cloud.size() < static_cast<size_t>(knn) + 1)
     {
       return cloud;
     }
 
-    auto cloud_ptr = std::make_shared<small_gicp::PointCloud>(cloud);
-    small_gicp::KdTree<small_gicp::PointCloud> tree(cloud_ptr, small_gicp::KdTreeBuilder()); //建KdTree
-
-    std::vector<double> mean_knn_dist(cloud.size(), 0.0);
-    std::vector<size_t> knn_indices(knn_query_size);
-    std::vector<double> knn_sq_dists(knn_query_size);
-    for (size_t i = 0; i < cloud.size(); i++)
-    {
-      const size_t found = tree.knn_search(cloud.points[i], knn_query_size, knn_indices.data(), knn_sq_dists.data()); //邻居个数
-      if (found <= 1)
-      {
-        mean_knn_dist[i] = std::numeric_limits<double>::infinity();
-        continue;
-      }
-
-      double sum = 0.0;
-      size_t count = 0;
-      for (size_t j = 0; j < found; j++)
-      {
-        if (knn_indices[j] == i)
-        {
-          continue;
-        }
-        sum += std::sqrt(std::max(knn_sq_dists[j], 0.0));
-        count++;
-      }
-      mean_knn_dist[i] = count == 0 ? std::numeric_limits<double>::infinity() : (sum / static_cast<double>(count));
-    }
-
-    double mean = 0.0;
-    size_t valid_count = 0;
-    for (const double d : mean_knn_dist)
-    {
-      if (!std::isfinite(d))
-      {
-        continue;
-      }
-      mean += d;
-      valid_count++;
-    }
-    if (valid_count == 0)
-    {
-      return filtered;
-    }
-    mean /= static_cast<double>(valid_count);
-
-    double var = 0.0;
-    for (const double d : mean_knn_dist)
-    {
-      if (!std::isfinite(d))
-      {
-        continue;
-      }
-      const double diff = d - mean;
-      var += diff * diff;
-    }
-    var /= static_cast<double>(valid_count);
-    const double stddev = std::sqrt(var);
-    const double threshold = mean + local_map_params_.sor_std_mul * stddev;
-
-    filtered.points.reserve(cloud.size());
-    for (size_t i = 0; i < cloud.size(); i++)
-    {
-      if (mean_knn_dist[i] <= threshold)
-      {
-        filtered.points.push_back(cloud.points[i]);
-      }
-    }
-
+    PointCloud::Ptr cloud_ptr(new PointCloud(cloud));
+    pcl::StatisticalOutlierRemoval<PointT> sor;
+    sor.setInputCloud(cloud_ptr);
+    sor.setMeanK(knn);
+    sor.setStddevMulThresh(local_map_params_.sor_std_mul);
+    sor.filter(filtered);
     return filtered;
   }
 
-  small_gicp::PointCloud MapServerNode::extract_dynamic_points_without_global_map(
-    const small_gicp::PointCloud& cloud) const
+  PointCloud MapServerNode::extract_dynamic_points_with_patchworkpp(
+    const PointCloud& cloud)
   {
-    small_gicp::PointCloud dynamic_points;
+    PointCloud dynamic_points;
+    dynamic_points.header.frame_id = cloud.header.frame_id;
+    if (cloud.empty())
+    {
+      return dynamic_points;
+    }
+    if (!patchworkpp_)
+    {
+      return extract_dynamic_points_without_global_map(cloud);
+    }
+
+    const std::string& cloud_frame = cloud.header.frame_id;
+    if (cloud_frame.empty())
+    {
+      ROS_WARN("Failed to lookup patchworkpp transform: input cloud has empty frame_id");
+      return extract_dynamic_points_without_global_map(cloud);
+    }
+
+    Eigen::Isometry3d cloud_to_gravity;
+    Eigen::Vector3d lidar_origin_gravity;
+    try
+    {
+      cloud_to_gravity = utils::convert_to<Eigen::Isometry3d>(
+        tf_buffer_->lookupTransform(gravity_frame_, cloud_frame, ros::Time(0)).transform
+      );
+      lidar_origin_gravity = utils::convert_to<Eigen::Isometry3d>(
+        tf_buffer_->lookupTransform(gravity_frame_, lidar_frame_, ros::Time(0)).transform
+      ).translation().head<3>();
+    }
+    catch (const std::exception& ex)
+    {
+      ROS_WARN("Failed to lookup patchworkpp transform from '%s': %s", cloud_frame.c_str(), ex.what());
+      return extract_dynamic_points_without_global_map(cloud);
+    }
+
+    Eigen::MatrixXf input(static_cast<Eigen::Index>(cloud.size()), 3);
+    for (size_t i = 0; i < cloud.size(); ++i)
+    {
+      const pcl::PointXYZ& point = cloud.points[i];
+      const Eigen::Vector3d rel = cloud_to_gravity * Eigen::Vector3d(point.x, point.y, point.z) - lidar_origin_gravity;
+      input.row(static_cast<Eigen::Index>(i)) << static_cast<float>(rel.x()),
+                                                 static_cast<float>(rel.y()),
+                                                 static_cast<float>(rel.z());
+    }
+
+    patchworkpp_->estimateGround(input);
+
+    const Eigen::VectorXi nonground_indices = patchworkpp_->getNongroundIndices();
+    dynamic_points.points.reserve(static_cast<size_t>(nonground_indices.size()));
+    for (Eigen::Index i = 0; i < nonground_indices.size(); ++i)
+    {
+      const int idx = nonground_indices(i);
+      if (idx < 0 || static_cast<size_t>(idx) >= cloud.size())
+      {
+        continue;
+      }
+      dynamic_points.push_back(cloud.points[static_cast<size_t>(idx)]);
+    }
+
+    return dynamic_points;
+  }
+
+  PointCloud MapServerNode::extract_dynamic_points_without_global_map(
+    const PointCloud& cloud) const
+  {
+    PointCloud dynamic_points;
+    dynamic_points.header.frame_id = cloud.header.frame_id;
     if (cloud.empty())
     {
       return dynamic_points;
@@ -928,23 +1215,33 @@ namespace map_server
       return dynamic_points;
     }
 
-    auto cloud_with_normals_ptr = std::make_shared<small_gicp::PointCloud>(cloud);
-    auto local_tree = std::make_shared<small_gicp::KdTree<small_gicp::PointCloud>>(
-      cloud_with_normals_ptr, small_gicp::KdTreeBuilder());
-    small_gicp::estimate_normals(*cloud_with_normals_ptr, *local_tree, normal_knn);
+    PointCloud::Ptr cloud_ptr(new PointCloud(cloud));
+    pcl::search::KdTree<PointT>::Ptr tree(new pcl::search::KdTree<PointT>);
+    tree->setInputCloud(cloud_ptr);
+    pcl::NormalEstimation<PointT, pcl::Normal> normal_estimator;
+    normal_estimator.setInputCloud(cloud_ptr);
+    normal_estimator.setSearchMethod(tree);
+    normal_estimator.setKSearch(normal_knn);
+    pcl::PointCloud<pcl::Normal>::Ptr normals(new pcl::PointCloud<pcl::Normal>);
+    normal_estimator.compute(*normals);
+    if (normals->size() != cloud.size())
+    {
+      return dynamic_points;
+    }
 
     const double max_abs_nz = std::clamp(local_map_params_.without_global_cloud.vertical_normal_abs_z_max, 0.0, 1.0);
-    dynamic_points.points.reserve(cloud_with_normals_ptr->size());
-    for (size_t i = 0; i < cloud_with_normals_ptr->size(); i++)
+    dynamic_points.points.reserve(cloud.size());
+    for (size_t i = 0; i < cloud.size(); i++)
     {
-      const Eigen::Vector3d normal = cloud_with_normals_ptr->normal(i).head<3>();
-      if (!normal.allFinite() || normal.norm() < 1e-6)
+      const pcl::Normal& normal = normals->points[i];
+      const Eigen::Vector3d normal_vec(normal.normal_x, normal.normal_y, normal.normal_z);
+      if (!normal_vec.allFinite() || normal_vec.norm() < 1e-6)
       {
         continue;
       }
-      if (std::abs(normal.z()) <= max_abs_nz)
+      if (std::abs(normal_vec.z()) <= max_abs_nz)
       {
-        dynamic_points.points.push_back(cloud_with_normals_ptr->point(i));
+        dynamic_points.push_back(cloud.points[i]);
       }
     }
 
@@ -957,7 +1254,7 @@ namespace map_server
    *@param dynamic_points 输入的动态点
    *@return 障碍物掩模
    * **/
-  cv::Mat MapServerNode::create_obstacle_mask(const small_gicp::PointCloud& dynamic_points) const
+  cv::Mat MapServerNode::create_obstacle_mask(const PointCloud& dynamic_points) const
   {
     cv::Mat counts = cv::Mat::zeros(map_size_y_, map_size_x_, CV_32SC1);
     cv::Mat mask = cv::Mat::zeros(map_size_y_, map_size_x_, CV_8UC1);
@@ -965,9 +1262,12 @@ namespace map_server
     cv::Mat z_max(map_size_y_, map_size_x_, CV_64FC1, cv::Scalar(-std::numeric_limits<double>::infinity()));
     for (const auto& pt : dynamic_points.points)
     {
-      if (!std::isfinite(pt.x()) || !std::isfinite(pt.y()) || !std::isfinite(pt.z())) continue;
-      const int map_x = grid_.cell_x(pt.x());
-      const int map_y = grid_.cell_y(pt.y());
+      const double px = static_cast<double>(pt.x);
+      const double py = static_cast<double>(pt.y);
+      const double pz = static_cast<double>(pt.z);
+      if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)) continue;
+      const int map_x = grid_.cell_x(px);
+      const int map_y = grid_.cell_y(py);
       if (!grid_.in_bounds(map_x, map_y)) continue;
 
       int& cell = counts.at<int>(map_y, map_x);
@@ -975,8 +1275,8 @@ namespace map_server
 
       double& cell_z_min = z_min.at<double>(map_y, map_x);
       double& cell_z_max = z_max.at<double>(map_y, map_x);
-      cell_z_min = std::min(cell_z_min, pt.z());
-      cell_z_max = std::max(cell_z_max, pt.z());
+      cell_z_min = std::min(cell_z_min, pz);
+      cell_z_max = std::max(cell_z_max, pz);
 
       if (cell >= min_points_per_cell_ &&
           cell_z_max - cell_z_min >= local_map_params_.min_obstacle_column_thickness_m)
@@ -1267,7 +1567,7 @@ namespace map_server
   }
 
   void MapServerNode::pub_cloud(
-    const small_gicp::PointCloud& cloud,
+    const PointCloud& cloud,
     const ros::Time& stamp,
     const ros::Publisher& publisher
   ) const
@@ -1301,8 +1601,8 @@ namespace map_server
     msg.data.resize(msg.row_step * msg.height);
     for (size_t i = 0; i < num_points; i++)
     {
-      Eigen::Vector3f pt = points[i].head<3>().cast<float>();
-      std::memcpy(msg.data.data() + i * 12, pt.data(), sizeof(pt));
+      const float pt[3] = {points[i].x, points[i].y, points[i].z};
+      std::memcpy(msg.data.data() + i * 12, pt, sizeof(pt));
     }
     publisher.publish(msg);
   }
